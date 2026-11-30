@@ -29,9 +29,10 @@ Item {
   property string mode: "idle"
   property color color: Color.foreground
   property string fontFamily: Style.font.family
-  // The size a glyph would be set at here. It only sizes a standalone use --
-  // the panel header -- on the bar's own ratio of icon canvas to icon font. In
-  // the bar the canvas sets the size and this is ignored.
+  // The size a glyph would be set at here. The canvas and the mark follow it
+  // on the bar's own ratios of icon canvas and painted icon to icon font, so
+  // the bar's icon font gives exactly the bar's sizes and the panel header's
+  // larger font a proportionally larger mark.
   property real fontSize: Style.bar.iconFont
 
   readonly property string warningGlyph: "\u{F0026}"   // md-alert
@@ -92,27 +93,38 @@ Item {
   onHeightChanged: realign()
   onVisibleChanged: realign()
 
-  // Device coordinates back to this item's.
-  function lx(d) { return d / dpr - origin.x }
-  function ly(d) { return d / dpr - origin.y }
+  // Device coordinates back to the ink box's, which everything is drawn in.
+  function lx(d) { return d / dpr - origin.x - inkBox.x }
+  function ly(d) { return d / dpr - origin.y - inkBox.y }
 
   // --- layout, in whole device pixels --------------------------------------
   //
-  // The reference, in units of its stroke s: a frame 11s by 9s, a dot of
-  // radius 1.5s, gaps of about s, and the frame opening 6.5s from the corner,
-  // leaving a stub of 1.5s under the top stroke. Those are re-solved here in
-  // whole pixels, the gap shrinking first when they do not all fit.
-  readonly property int canvas: Math.floor(Math.min(width, height) * dpr)
-  readonly property int frameWidth: Math.max(8, canvas - 2)
+  // The frame is the size a font glyph is painted at in the bar -- not the
+  // icon canvas around it. The bar's BarIconContent scales a drawn icon until
+  // its ink spans Style.bar.iconSize; drawn to fill the canvas, the mark was
+  // shrunk by about 0.78, which thinned every stroke and threw it off the
+  // pixel grid. Drawn at the painted size it is scaled by exactly 1.
+  readonly property real paintedSize: Style.bar.iconSize * (fontSize / Style.bar.iconFont)
+
+  // The frame snaps inwards to whole device pixels inside the ink box
+  // (below), so it never pokes out of it.
+  readonly property int frameLeft: Math.ceil((origin.x + inkBox.x) * dpr)
+  readonly property int frameWidth: Math.max(8, Math.floor((origin.x + inkBox.x + inkBox.width) * dpr) - frameLeft)
   readonly property int frameHeight: Math.round(frameWidth * 9 / 11)
-  readonly property int stroke: Math.max(1, Math.round(frameWidth * 0.09))
-  readonly property int dot: Math.max(2, Math.round(1.5 * stroke))
+  readonly property int frameTop: Math.ceil((origin.y + inkBox.y) * dpr
+    + (inkBox.height * dpr - 1 - frameHeight) / 2)
+
+  // Weights from the font's own cast glyph (md-cast), so the mark sits with
+  // the bar's other icons: a stroke of 34/368 of the frame width and a dot of
+  // about 1.5 strokes. Whole pixels cannot always hold the font's gap of a
+  // stroke between waves, so the stub under the top stroke gives way first,
+  // down to two strokes, before the gaps do.
+  readonly property int stroke: Math.max(1, Math.round(frameWidth * 34 / 368))
+  readonly property int dot: Math.max(2, Math.round(1.47 * stroke))
   readonly property int gap: Math.max(1, Math.min(stroke,
-    Math.floor((frameHeight - 2.5 * stroke - dot - 2 * stroke) / 3)))
+    Math.floor((frameHeight - 2 * stroke - dot - 2 * stroke) / 3)))
   readonly property int opening: dot + 3 * gap + 2 * stroke
 
-  readonly property int frameLeft: Math.round(origin.x * dpr + (canvas - frameWidth) / 2)
-  readonly property int frameTop: Math.round(origin.y * dpr + (canvas - frameHeight) / 2)
   readonly property int frameRight: frameLeft + frameWidth
   readonly property int frameBottom: frameTop + frameHeight
 
@@ -181,111 +193,126 @@ Item {
     }
   }
 
-  // The frame, drawn along its centreline with flat ends where it opens.
-  Shape {
-    anchors.fill: parent
-    preferredRendererType: Shape.CurveRenderer
+  // The box the bar measures, and everything is drawn in. The bar sizes and
+  // centres a drawn icon on the bounds of its ink. Measured on the strokes,
+  // those moved with the pixel snapping, which moved the icon, which re-snapped
+  // the strokes -- a loop. Clipped to this box, the bounds are always exactly
+  // the box: its width is the painted size, so the bar's scale is exactly 1.
+  Rectangle {
+    id: inkBox
+    color: "transparent"
+    clip: true
+    width: root.paintedSize
+    height: (Math.round(root.paintedSize * root.dpr * 9 / 11) + 1) / root.dpr
+    x: (root.width - width) / 2
+    y: (root.height - height) / 2
 
-    ShapePath {
-      id: frame
-      readonly property real xl: root.frameLeft + root.stroke / 2
-      readonly property real xr: root.frameRight - root.stroke / 2
-      readonly property real yt: root.frameTop + root.stroke / 2
-      readonly property real yb: root.frameBottom - root.stroke / 2
-      readonly property real corner: root.stroke
-      strokeWidth: root.stroke / root.dpr
-      strokeColor: root.color
-      fillColor: "transparent"
-      capStyle: ShapePath.FlatCap
-      startX: root.lx(xl)
-      startY: root.ly(root.frameBottom - root.opening)
-      PathLine { x: root.lx(frame.xl); y: root.ly(frame.yt + frame.corner) }
-      PathArc { x: root.lx(frame.xl + frame.corner); y: root.ly(frame.yt); radiusX: frame.corner / root.dpr; radiusY: frame.corner / root.dpr }
-      PathLine { x: root.lx(frame.xr - frame.corner); y: root.ly(frame.yt) }
-      PathArc { x: root.lx(frame.xr); y: root.ly(frame.yt + frame.corner); radiusX: frame.corner / root.dpr; radiusY: frame.corner / root.dpr }
-      PathLine { x: root.lx(frame.xr); y: root.ly(frame.yb - frame.corner) }
-      PathArc { x: root.lx(frame.xr - frame.corner); y: root.ly(frame.yb); radiusX: frame.corner / root.dpr; radiusY: frame.corner / root.dpr }
-      PathLine {
-        x: root.lx(root.closed ? frame.xl + frame.corner : root.frameLeft + root.opening)
-        y: root.ly(frame.yb)
+    // The frame, drawn along its centreline with flat ends where it opens.
+    Shape {
+      anchors.fill: parent
+      preferredRendererType: Shape.CurveRenderer
+
+      ShapePath {
+        id: frame
+        readonly property real xl: root.frameLeft + root.stroke / 2
+        readonly property real xr: root.frameRight - root.stroke / 2
+        readonly property real yt: root.frameTop + root.stroke / 2
+        readonly property real yb: root.frameBottom - root.stroke / 2
+        readonly property real corner: root.stroke
+        strokeWidth: root.stroke / root.dpr
+        strokeColor: root.color
+        fillColor: "transparent"
+        capStyle: ShapePath.FlatCap
+        startX: root.lx(xl)
+        startY: root.ly(root.frameBottom - root.opening)
+        PathLine { x: root.lx(frame.xl); y: root.ly(frame.yt + frame.corner) }
+        PathArc { x: root.lx(frame.xl + frame.corner); y: root.ly(frame.yt); radiusX: frame.corner / root.dpr; radiusY: frame.corner / root.dpr }
+        PathLine { x: root.lx(frame.xr - frame.corner); y: root.ly(frame.yt) }
+        PathArc { x: root.lx(frame.xr); y: root.ly(frame.yt + frame.corner); radiusX: frame.corner / root.dpr; radiusY: frame.corner / root.dpr }
+        PathLine { x: root.lx(frame.xr); y: root.ly(frame.yb - frame.corner) }
+        PathArc { x: root.lx(frame.xr - frame.corner); y: root.ly(frame.yb); radiusX: frame.corner / root.dpr; radiusY: frame.corner / root.dpr }
+        PathLine {
+          x: root.lx(root.closed ? frame.xl + frame.corner : root.frameLeft + root.opening)
+          y: root.ly(frame.yb)
+        }
+      }
+
+      // The rest of the frame, closing it, on error only. A path of its own:
+      // a zero-radius arc still draws its chord, so leaving the segment in the
+      // open frame with nothing to draw hooked its bottom edge up the left side.
+      ShapePath {
+        strokeWidth: root.closed ? root.stroke / root.dpr : 0
+        strokeColor: root.closed ? root.color : "transparent"
+        fillColor: "transparent"
+        capStyle: ShapePath.FlatCap
+        startX: root.lx(frame.xl + frame.corner)
+        startY: root.ly(frame.yb)
+        PathArc { x: root.lx(frame.xl); y: root.ly(frame.yb - frame.corner); radiusX: frame.corner / root.dpr; radiusY: frame.corner / root.dpr }
+        PathLine { x: root.lx(frame.xl); y: root.ly(root.frameBottom - root.opening) }
       }
     }
 
-    // The rest of the frame, closing it, on error only. A path of its own:
-    // a zero-radius arc still draws its chord, so leaving the segment in the
-    // open frame with nothing to draw hooked its bottom edge up the left side.
-    ShapePath {
-      strokeWidth: root.closed ? root.stroke / root.dpr : 0
-      strokeColor: root.closed ? root.color : "transparent"
-      fillColor: "transparent"
-      capStyle: ShapePath.FlatCap
-      startX: root.lx(frame.xl + frame.corner)
-      startY: root.ly(frame.yb)
-      PathArc { x: root.lx(frame.xl); y: root.ly(frame.yb - frame.corner); radiusX: frame.corner / root.dpr; radiusY: frame.corner / root.dpr }
-      PathLine { x: root.lx(frame.xl); y: root.ly(root.frameBottom - root.opening) }
-    }
-  }
+    Shape {
+      id: waves
+      anchors.fill: parent
+      visible: root.mode === "idle" || root.mode === "scanning" || root.mode === "connecting"
+      preferredRendererType: Shape.CurveRenderer
 
-  Shape {
-    id: waves
-    anchors.fill: parent
-    visible: root.mode === "idle" || root.mode === "scanning" || root.mode === "connecting"
-    preferredRendererType: Shape.CurveRenderer
+      SequentialAnimation on opacity {
+        running: root.mode === "connecting"
+        loops: Animation.Infinite
+        alwaysRunToEnd: true
+        NumberAnimation { to: 0.2; duration: 550; easing.type: Easing.InOutSine }
+        NumberAnimation { to: 1.0; duration: 550; easing.type: Easing.InOutSine }
+      }
 
-    SequentialAnimation on opacity {
-      running: root.mode === "connecting"
-      loops: Animation.Infinite
-      alwaysRunToEnd: true
-      NumberAnimation { to: 0.2; duration: 550; easing.type: Easing.InOutSine }
-      NumberAnimation { to: 1.0; duration: 550; easing.type: Easing.InOutSine }
+      QuarterDisc {
+        radius: root.dot
+        fillColor: root.lit >= 1 ? root.color : "transparent"
+      }
+      Wave { index: 0 }
+      Wave { index: 1 }
     }
 
-    QuarterDisc {
-      radius: root.dot
-      fillColor: root.lit >= 1 ? root.color : "transparent"
+    Shape {
+      anchors.fill: parent
+      visible: root.mode === "streaming"
+      preferredRendererType: Shape.CurveRenderer
+      QuarterDisc { radius: root.pieRadius; fillColor: root.color }
     }
-    Wave { index: 0 }
-    Wave { index: 1 }
-  }
 
-  Shape {
-    anchors.fill: parent
-    visible: root.mode === "streaming"
-    preferredRendererType: Shape.CurveRenderer
-    QuarterDisc { radius: root.pieRadius; fillColor: root.color }
-  }
+    // --- error ---------------------------------------------------------------
 
-  // --- error ---------------------------------------------------------------
+    // The font's warning sign, fitted inside the closed frame with a pixel's
+    // margin, pointing up as a warning should.
+    TextMetrics {
+      id: warningMetrics
+      font.family: root.fontFamily
+      font.pixelSize: 100
+      text: root.warningGlyph
+    }
 
-  // The font's warning sign, fitted inside the closed frame with a pixel's
-  // margin, pointing up as a warning should.
-  TextMetrics {
-    id: warningMetrics
-    font.family: root.fontFamily
-    font.pixelSize: 100
-    text: root.warningGlyph
-  }
+    Text {
+      visible: root.mode === "error"
+      textFormat: Text.PlainText
+      text: root.warningGlyph
+      color: root.color
+      font.family: root.fontFamily
+      // Grayscale outline rendering. At the fractional size this is fitted to,
+      // the default path antialiased it with coloured subpixel fringes.
+      renderType: Text.CurveRendering
 
-  Text {
-    visible: root.mode === "error"
-    textFormat: Text.PlainText
-    text: root.warningGlyph
-    color: root.color
-    font.family: root.fontFamily
-    // Grayscale outline rendering. At the fractional size this is fitted to,
-    // the default path antialiased it with coloured subpixel fringes.
-    renderType: Text.CurveRendering
+      readonly property real roomHeight: (root.frameHeight - 2 * root.stroke - 2) / root.dpr
+      readonly property real roomWidth: (root.frameWidth - 2 * root.stroke - 2) / root.dpr
+      readonly property real k: Math.min(roomHeight / warningMetrics.tightBoundingRect.height,
+                                         roomWidth / warningMetrics.tightBoundingRect.width)
+      font.pixelSize: Math.max(1, 100 * k)
 
-    readonly property real roomHeight: (root.frameHeight - 2 * root.stroke - 2) / root.dpr
-    readonly property real roomWidth: (root.frameWidth - 2 * root.stroke - 2) / root.dpr
-    readonly property real k: Math.min(roomHeight / warningMetrics.tightBoundingRect.height,
-                                       roomWidth / warningMetrics.tightBoundingRect.width)
-    font.pixelSize: Math.max(1, 100 * k)
-
-    x: root.lx((root.frameLeft + root.frameRight) / 2)
-      - (warningMetrics.tightBoundingRect.x + warningMetrics.tightBoundingRect.width / 2) * k
-    y: root.ly((root.frameTop + root.frameBottom) / 2)
-      - (warningMetrics.tightBoundingRect.y + warningMetrics.tightBoundingRect.height / 2) * k
-      + warningMetrics.boundingRect.y * k
+      x: root.lx((root.frameLeft + root.frameRight) / 2)
+        - (warningMetrics.tightBoundingRect.x + warningMetrics.tightBoundingRect.width / 2) * k
+      y: root.ly((root.frameTop + root.frameBottom) / 2)
+        - (warningMetrics.tightBoundingRect.y + warningMetrics.tightBoundingRect.height / 2) * k
+        + warningMetrics.boundingRect.y * k
+    }
   }
 }

@@ -214,7 +214,8 @@ will hide it. Check from a terminal:
 
 ```bash
 doubletake -daemonize
-doubletake-ctl discover
+doubletake ctl discover      # doubletake 0.7.0 and later
+doubletake-ctl discover      # earlier releases, including doubletake-alchemy-bin
 ```
 
 **An AirPlay device says "Wrong PIN or password".** The receiver rejected the
@@ -297,7 +298,7 @@ exactly where a connection stalled.
 | --------------------------------------------------- | ---------------- | ------------------------------------------------- |
 | `OMARCHY_WIRELESS_DISPLAY_WAYCAST_BIN`              | `waycast`        | Path to the waycast binary                        |
 | `OMARCHY_WIRELESS_DISPLAY_DOUBLETAKE_BIN`           | `doubletake`     | Path to the doubletake binary                     |
-| `OMARCHY_WIRELESS_DISPLAY_DOUBLETAKE_CTL_BIN`       | `doubletake-ctl` | Path to its control client                        |
+| `OMARCHY_WIRELESS_DISPLAY_DOUBLETAKE_CTL_BIN`       | see below        | Path to a separate control client                 |
 | `OMARCHY_WIRELESS_DISPLAY_INTERFACE`                | autodetected     | Wi-Fi interface for Miracast discovery            |
 | `OMARCHY_WIRELESS_DISPLAY_DISCOVER_TIMEOUT`         | `8`              | Search duration, seconds                          |
 | `OMARCHY_WIRELESS_DISPLAY_DISCONNECT_GRACE_SECONDS` | `10`             | Teardown grace before force-kill                  |
@@ -305,6 +306,19 @@ exactly where a connection stalled.
 | `OMARCHY_WIRELESS_DISPLAY_MAX_EVENTS`               | `200`            | Events accepted before a session is judged broken |
 | `OMARCHY_WIRELESS_DISPLAY_MAX_STDERR_BYTES`         | `65536`          | Daemon stderr retained                            |
 | `OMARCHY_WIRELESS_DISPLAY_FLOOD_GRACE_SECONDS`      | `2`              | Teardown grace for a session stopped for flooding |
+
+doubletake's control client is found automatically. doubletake 0.7.0 built it
+into the main binary as `doubletake ctl`; earlier releases, including
+`doubletake-alchemy-bin`, ship a separate `doubletake-ctl`. A separate
+`doubletake-ctl` on `PATH` is used when present. Otherwise `doubletake ctl` is
+used, but only once `doubletake -help` confirms the binary has it: an older
+`doubletake` would not reject `ctl`, it would ignore it and start mirroring.
+Setting `OMARCHY_WIRELESS_DISPLAY_DOUBLETAKE_CTL_BIN` forces a particular
+separate client.
+
+The mode flag (`-mode mirror|extend`) is passed only when the running daemon
+reports `per_session_mode`. Upstream doubletake has no such flag yet, so with
+it every AirPlay connection mirrors and the EXTEND switch stays hidden.
 
 ### How the two backends are driven
 
@@ -346,7 +360,7 @@ field naming which of the two it asked for, and the panel expands that row into
 a prompt. The answer travels on stdin the whole way — from the panel's `Process`
 into `omarchy-wireless-display-ctl credential <id>`, and from there straight to
 doubletake's control socket, which the script speaks itself rather than going
-through `doubletake-ctl`. That client takes the code as a command-line
+through the control client. That client takes the code as a command-line
 argument, and an argument is readable by every local user with `ps`.
 
 Only one connection is set up at a time, whichever protocol. Both backends

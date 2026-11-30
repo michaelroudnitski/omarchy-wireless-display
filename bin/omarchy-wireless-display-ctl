@@ -66,7 +66,11 @@ AIRPLAY_DAEMON_PID_FILE="$STATE_DIR/airplay-daemon.pid"
 
 WAYCAST="${OMARCHY_WIRELESS_DISPLAY_WAYCAST_BIN:-waycast}"
 DOUBLETAKE="${OMARCHY_WIRELESS_DISPLAY_DOUBLETAKE_BIN:-doubletake}"
-DOUBLETAKE_CTL="${OMARCHY_WIRELESS_DISPLAY_DOUBLETAKE_CTL_BIN:-doubletake-ctl}"
+# The control client, as a command line. Resolved on first use by
+# resolve_doubletake_ctl; empty until then, and empty after it when there is
+# no client to be had.
+DOUBLETAKE_CTL=()
+DOUBLETAKE_CTL_RESOLVED=""
 AIRPLAY_SOCKET="${XDG_RUNTIME_DIR:-/tmp}/doubletake.sock"
 DISCOVER_TIMEOUT="${OMARCHY_WIRELESS_DISPLAY_DISCOVER_TIMEOUT:-8}"
 DISCONNECT_GRACE_SECONDS="${OMARCHY_WIRELESS_DISPLAY_DISCONNECT_GRACE_SECONDS:-10}"
@@ -354,12 +358,43 @@ has_protocol_session() {
 
 # --- AirPlay: doubletake daemon ----------------------------------------
 
-airplay_available() { command -v "$DOUBLETAKE_CTL" >/dev/null 2>&1; }
+# doubletake 0.7.0 folded its control client into the main binary as
+# `doubletake ctl`; earlier releases, the Alchemy fork's among them, ship it as
+# a separate `doubletake-ctl`. The separate client is taken where it exists.
+#
+# `doubletake ctl` is used only once the binary is seen to understand it. An
+# older one does not refuse the word: it ignores it, so `doubletake ctl status`
+# would start a mirroring session of its own. `-help` prints usage and exits
+# without doing anything, and from 0.7.0 that usage names `doubletake ctl`.
+resolve_doubletake_ctl() {
+  [[ -n $DOUBLETAKE_CTL_RESOLVED ]] && return 0
+  DOUBLETAKE_CTL_RESOLVED=1
+  if [[ -n ${OMARCHY_WIRELESS_DISPLAY_DOUBLETAKE_CTL_BIN:-} ]]; then
+    command -v "$OMARCHY_WIRELESS_DISPLAY_DOUBLETAKE_CTL_BIN" >/dev/null 2>&1 \
+      && DOUBLETAKE_CTL=("$OMARCHY_WIRELESS_DISPLAY_DOUBLETAKE_CTL_BIN")
+  elif command -v doubletake-ctl >/dev/null 2>&1; then
+    DOUBLETAKE_CTL=(doubletake-ctl)
+  elif command -v "$DOUBLETAKE" >/dev/null 2>&1; then
+    # Captured whole rather than piped into `grep -q`: under pipefail, grep
+    # quitting at its first match can kill the writer with SIGPIPE and fail
+    # the test on exactly the binary it should accept.
+    local usage
+    usage=$(LC_ALL=C timeout 5 "$DOUBLETAKE" -help 2>&1)
+    [[ $usage == *"doubletake ctl"* ]] && DOUBLETAKE_CTL=("$DOUBLETAKE" ctl)
+  fi
+  return 0
+}
+
+airplay_available() {
+  resolve_doubletake_ctl
+  (( ${#DOUBLETAKE_CTL[@]} > 0 ))
+}
 
 miracast_available() { command -v "$WAYCAST" >/dev/null 2>&1; }
 
 airplay_daemon_running() {
-  [[ -S $AIRPLAY_SOCKET ]] && "$DOUBLETAKE_CTL" status >/dev/null 2>&1
+  [[ -S $AIRPLAY_SOCKET ]] && airplay_available \
+    && "${DOUBLETAKE_CTL[@]}" status >/dev/null 2>&1
 }
 
 # doubletake's daemon runs continuous mDNS discovery, so it is started only
@@ -469,7 +504,7 @@ sync_airplay() {
   fi
 
   local resp
-  resp=$(bounded_run "$MAX_REPLY_BYTES" "$REPLY_TIMEOUT_SECONDS" "$DOUBLETAKE_CTL" status) || resp=""
+  resp=$(bounded_run "$MAX_REPLY_BYTES" "$REPLY_TIMEOUT_SECONDS" "${DOUBLETAKE_CTL[@]}" status) || resp=""
 
   local parsed
   parsed=$(jq -c '{
@@ -794,7 +829,7 @@ cmd_scan_start() {
       deadline=$(( SECONDS + DISCOVER_TIMEOUT ))
       while (( SECONDS < deadline )); do
         result=$(bounded_run "$MAX_REPLY_BYTES" "$REPLY_TIMEOUT_SECONDS" \
-          "$DOUBLETAKE_CTL" discover) || result=""
+          "${DOUBLETAKE_CTL[@]}" discover) || result=""
         peers=$(jq -c '[.devices[]? | {
             id: ("airplay:" + .ip),
             address: .ip,
@@ -1207,9 +1242,17 @@ connect_airplay() {
   # now belongs to bounded_run, and doubletake prints its refusal as JSON on
   # stdout before exiting non-zero anyway, so `.ok` is the more direct answer.
   local out
-  # The mode is a flag, so it goes before the subcommand.
+  # The mode is a flag, so it goes before the subcommand -- and only to a
+  # daemon that takes a mode per connection. Upstream doubletake's client has
+  # no -mode at all and refuses the whole command over it; left out, the
+  # daemon uses its startup default, which for one started here is mirror,
+  # and mirror is all such a daemon can be asked for anyway.
+  local mode_args=()
+  if [[ $(jq -r '.per_session_mode == true' <<<"$caps") == true ]]; then
+    mode_args=(-mode "$mode")
+  fi
   if ! out=$(bounded_run "$MAX_REPLY_BYTES" "$REPLY_TIMEOUT_SECONDS" \
-      "$DOUBLETAKE_CTL" -mode "$mode" connect "$address") \
+      "${DOUBLETAKE_CTL[@]}" "${mode_args[@]}" connect "$address") \
     || [[ $(jq -r '.ok // false' <<<"$out" 2>/dev/null) != true ]]; then
     local message
     message=$(jq -r '.error // empty' <<<"$out" 2>/dev/null)
@@ -1280,7 +1323,7 @@ cmd_disconnect() {
   if [[ -z $display_id ]]; then
     mark_leaving '.' "$((DISCONNECT_GRACE_SECONDS + REPLY_TIMEOUT_SECONDS + 30))"
     stop_miracast_session
-    airplay_daemon_running && "$DOUBLETAKE_CTL" disconnect >/dev/null 2>&1
+    airplay_daemon_running && "${DOUBLETAKE_CTL[@]}" disconnect >/dev/null 2>&1
     mark_leaving '.' "$settle"
     update_state '
         .pending = []
@@ -1313,7 +1356,7 @@ cmd_disconnect() {
       # pressing disconnect. The tombstone covers that window and the one
       # after it.
       mark_leaving 'select(.id == $id)' "$((REPLY_TIMEOUT_SECONDS + 30))" --arg id "$display_id"
-      airplay_daemon_running && "$DOUBLETAKE_CTL" disconnect "$address" >/dev/null 2>&1
+      airplay_daemon_running && "${DOUBLETAKE_CTL[@]}" disconnect "$address" >/dev/null 2>&1
       mark_leaving 'select(.id == $id)' "$settle" --arg id "$display_id"
 
       update_state '

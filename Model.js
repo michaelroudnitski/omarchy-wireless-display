@@ -90,47 +90,278 @@ function isValidPeer(peer) {
 // Anything not in `peers` is appended after them. That covers a session that
 // outlived the scan that found it, and an AirPlay stream started by another
 // client entirely, which the panel adopts and has never discovered itself.
-function displays(state) {
-  var out = []
-  var seen = {}
+function displays(state, prefs) {
+  state = state && typeof state === "object" ? state : parseState("")
+  var connected = Array.isArray(state.connected) ? state.connected : []
+  var pending = Array.isArray(state.pending) ? state.pending : []
+  var peers = Array.isArray(state.peers) ? state.peers : []
+  var cleanPrefs = normalizePrefs(prefs)
 
-  function entryFor(list, id) {
+  var out = []
+  var seenIds = {}
+  var seenKeys = {}
+
+  function entryKey(e) {
+    return targetKey(e)
+  }
+
+  function entryFor(list, id, key) {
     for (var i = 0; i < list.length; i++) {
-      if (list[i].id === id) return list[i]
+      if ((id && list[i].id === id) || (key && entryKey(list[i]) === key)) return list[i]
     }
     return null
   }
 
-  function push(entry, connected, pending) {
-    if (!entry || seen[entry.id]) return
-    seen[entry.id] = true
+  function push(entry, isConnected, isPending) {
+    if (!entry || typeof entry.id !== "string" || entry.id === "") return
+    var key = entryKey(entry)
+    var sk = "k|" + entry.id
+    var kk = "k|" + (key || "")
+    if (seenIds[sk] || (key && seenKeys[kk])) return
+    seenIds[sk] = true
+    if (key) seenKeys[kk] = true
     out.push({
       id: entry.id,
+      key: key,
       name: peerLabel(entry),
-      protocol: entry.protocol,
+      protocol: entry.protocol || "",
+      address: entry.address || "",
       mode: entry.mode || "",
       output: entry.output || "",
-      connected: !!connected,
-      pending: !!pending,
+      connected: !!isConnected,
+      pending: !!isPending,
+      pinned: false,
       // Which credential the receiver is waiting on, if any. Only a pending
       // display can carry one, and only AirPlay produces them.
-      awaiting: pending ? (entry.awaiting || "") : ""
+      awaiting: isPending ? (entry.awaiting || "") : ""
     })
   }
 
-  sortPeers(state.peers).forEach(function(peer) {
+  sortPeers(peers).forEach(function(peer) {
     // The session record wins over the peer record where they overlap: it is
     // the one carrying the negotiated mode and the output name.
-    var live = entryFor(state.connected, peer.id)
+    var peerKey = entryKey(peer)
+    var live = entryFor(connected, peer.id, peerKey)
     if (live) return push(live, true, false)
-    live = entryFor(state.pending, peer.id)
+    live = entryFor(pending, peer.id, peerKey)
     if (live) return push(live, false, true)
     push(peer, false, false)
   })
 
-  state.connected.forEach(function(d) { push(d, true, false) })
-  state.pending.forEach(function(d) { push(d, false, true) })
-  return out
+  connected.forEach(function(d) { push(d, true, false) })
+  pending.forEach(function(d) { push(d, false, true) })
+
+  // Hidden entries never hide a live session from view, even if someone
+  // hand-edited the prefs file while that session was running.
+  var hiddenMap = {}
+  cleanPrefs.hidden.forEach(function(h) {
+    if (h.key) hiddenMap["k|" + h.key] = true
+  })
+  var visibleList = []
+  for (var i = 0; i < out.length; i++) {
+    if (!out[i].connected && !out[i].pending && hiddenMap["k|" + out[i].key]) continue
+    visibleList.push(out[i])
+  }
+
+  // Pins sit above unpinned displays, in pin-list order. Everything unpinned
+  // keeps the unchanged discovery/signal order so rows don't jump on polls.
+  var byKeyMap = {}
+  visibleList.forEach(function(item, idx) {
+    byKeyMap["k|" + item.key] = idx
+  })
+  var placed = {}
+  var ordered = []
+
+  for (var p = 0; p < cleanPrefs.pins.length; p++) {
+    var pk = cleanPrefs.pins[p].key
+    var pos = byKeyMap["k|" + pk]
+    if (pos !== undefined && visibleList[pos] && !placed[pos]) {
+      placed[pos] = true
+      var item = visibleList[pos]
+      item.pinned = true
+      ordered.push(item)
+    }
+  }
+  for (var r = 0; r < visibleList.length; r++) {
+    if (!placed[r]) ordered.push(visibleList[r])
+  }
+  return ordered
+}
+
+// ---------------------------------------------------------------- prefs
+//
+// Pin and hide settings live in ~/.config/omarchy/wireless-display-prefs.json
+// and persist across shell restarts. Matching uses a stable target key rather
+// than `airplay:<ip>` ids, since DHCP can hand a TV a new address tomorrow:
+// AirPlay record matches by protocol + mDNS label (Bonjour keeps those unique
+// on a LAN), and Miracast receivers match by their P2P device MAC.
+
+var MAX_PREF_ITEMS = 200
+
+function cleanString(value, maxLen) {
+  return typeof value === "string" ? value.trim().slice(0, maxLen) : ""
+}
+
+function targetKey(item) {
+  if (!item || typeof item !== "object") return ""
+  var protocol = cleanString(item.protocol, 32)
+  var name = cleanString(item.name, 180)
+  if (protocol === "airplay") {
+    return "airplay-name:" + (name || cleanString(item.id, 220)).toLowerCase()
+  }
+  if (protocol === "miracast") {
+    var mac = cleanString(item.address || item.id || name, 220).toLowerCase()
+    if (mac.indexOf("miracast:") === 0) mac = mac.substring(9)
+    return mac ? "miracast-mac:" + mac : ""
+  }
+  var fallbackId = cleanString(item.id, 220)
+  return fallbackId ? "id:" + fallbackId : ""
+}
+
+function keyProtocol(key) {
+  if (key.indexOf("airplay-name:") === 0) return "airplay"
+  if (key.indexOf("miracast-mac:") === 0 || key.indexOf("miracast:") === 0) return "miracast"
+  return ""
+}
+
+function keyDisplayName(key) {
+  if (key.indexOf("airplay-name:") === 0) return key.substring("airplay-name:".length)
+  if (key.indexOf("id:") === 0) return key.substring(3)
+  return key
+}
+
+function recordFor(item, forcedKey) {
+  if (typeof item === "string") item = { key: item.trim() }
+  if (!item || typeof item !== "object") return null
+  var key = cleanString(forcedKey || item.key, 240) || targetKey(item)
+  if (!key) return null
+
+  // Canonicalise legacy key prefixes so string and object forms agree.
+  if (key.indexOf("airplay-name:") === 0) {
+    key = "airplay-name:" + key.substring("airplay-name:".length).toLowerCase()
+  } else if (key.indexOf("miracast:") === 0 || key.indexOf("miracast-mac:") === 0) {
+    key = "miracast-mac:" + key.replace(/^miracast(?:-mac)?:/, "").toLowerCase()
+  }
+
+  var protocol = cleanString(item.protocol, 32) || keyProtocol(key)
+  var name = cleanString(item.name, 180)
+  if (!name) {
+    name = key.indexOf("airplay-name:") === 0
+      ? key.substring("airplay-name:".length)
+      : keyDisplayName(key)
+  }
+  return { key: key, name: name, protocol: protocol }
+}
+
+function defaultPrefs() {
+  return { version: 1, pins: [], hidden: [] }
+}
+
+function parsePrefs(rawText) {
+  var obj = null
+  if (typeof rawText === "string") {
+    if (rawText.trim() === "") return defaultPrefs()
+    try { obj = JSON.parse(rawText) } catch (e) { return defaultPrefs() }
+  } else {
+    obj = rawText
+  }
+  return normalizePrefs(obj)
+}
+
+function normalizePrefs(raw) {
+  var defaults = defaultPrefs()
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return defaults
+
+  function cleanList(list, fallback) {
+    if (!Array.isArray(list)) return fallback.slice()
+    var outList = []
+    var seen = {}
+    for (var i = 0; i < list.length && outList.length < MAX_PREF_ITEMS; i++) {
+      var tags = recordFor(list[i])
+      if (!tags || !tags.key || seen["k|" + tags.key]) continue
+      seen["k|" + tags.key] = true
+      outList.push(tags)
+    }
+    return outList
+  }
+
+  return {
+    version: 1,
+    // Respect an explicitly empty pins array -- that is how unpinning
+    // everything stays unpinned after a shell restart.
+    pins: Array.isArray(raw.pins) ? cleanList(raw.pins, []) : defaults.pins,
+    hidden: cleanList(raw.hidden, [])
+  }
+}
+
+function hasKeyRecord(list, key) {
+  for (var i = 0; i < (list || []).length; i++) {
+    if (list[i].key === key) return true
+  }
+  return false
+}
+
+function cloneList(list) {
+  return Array.isArray(list) ? list.slice(0, MAX_PREF_ITEMS) : []
+}
+
+function itemKeyOf(item) {
+  if (!item) return ""
+  if (typeof item === "string") return cleanString(item, 240)
+  return cleanString(item.key, 240) || targetKey(item)
+}
+
+function togglePin(prefs, item) {
+  var base = normalizePrefs(prefs)
+  var key = itemKeyOf(item)
+  if (!key) return base
+  var nextPins = []
+  var found = false
+  for (var i = 0; i < base.pins.length; i++) {
+    if (base.pins[i].key === key) {
+      found = true
+    } else {
+      nextPins.push(base.pins[i])
+    }
+  }
+  if (!found) {
+    var rec = recordFor(item, key)
+    if (rec) nextPins.push(rec)
+  }
+  return { version: 1, pins: nextPins.slice(0, MAX_PREF_ITEMS), hidden: cloneList(base.hidden) }
+}
+
+function setHidden(prefs, item, shouldHide) {
+  var base = normalizePrefs(prefs)
+  var key = itemKeyOf(item)
+  if (!key) return base
+  var nextHidden = []
+  for (var i = 0; i < base.hidden.length; i++) {
+    if (base.hidden[i].key !== key) nextHidden.push(base.hidden[i])
+  }
+  if (shouldHide) {
+    var rec = recordFor(item, key)
+    if (rec) {
+      rec.key = key
+      nextHidden.push(rec)
+    }
+  }
+  return { version: 1, pins: cloneList(base.pins), hidden: nextHidden.slice(0, MAX_PREF_ITEMS) }
+}
+
+function clearHidden(prefs) {
+  var base = normalizePrefs(prefs)
+  return { version: 1, pins: cloneList(base.pins), hidden: [] }
+}
+
+function isItemPinned(item, prefs) {
+  var key = itemKeyOf(item)
+  return key !== "" && hasKeyRecord(normalizePrefs(prefs).pins, key)
+}
+
+function isHiddenIn(hiddenList, key) {
+  if (!key || !Array.isArray(hiddenList)) return false
+  return hasKeyRecord(hiddenList, key)
 }
 
 // Whether a display's mode is a real choice, and so whether its row carries a
@@ -309,7 +540,7 @@ function headerSubtitle(state) {
     // Not U+1F517: that one is absent from the bar font and falls back to a
     // colour emoji, which would be the only one on the panel.
     default:
-      if (state.peers.length > 0) return "Click 󰌷 to pair"
+      if (state.peers.length > 0) return ""
       // Only after a scan has finished. Before that there is no news to
       // report and the line stays out of the way; saying "No display found"
       // on a panel that has not looked yet would be a claim, not a status.
@@ -388,6 +619,15 @@ if (typeof module !== "undefined") {
   module.exports = {
     parseState: parseState,
     isValidPeer: isValidPeer,
+    targetKey: targetKey,
+    defaultPrefs: defaultPrefs,
+    parsePrefs: parsePrefs,
+    normalizePrefs: normalizePrefs,
+    togglePin: togglePin,
+    setHidden: setHidden,
+    clearHidden: clearHidden,
+    isItemPinned: isItemPinned,
+    isHiddenIn: isHiddenIn,
     displays: displays,
     supportsExtend: supportsExtend,
     missingBackends: missingBackends,

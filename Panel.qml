@@ -3,6 +3,7 @@ import Quickshell
 import Quickshell.Io
 import qs.Ui
 import qs.Commons
+import qs.Commons as Commons
 import "Model.js" as Model
 
 // Wireless Display bar-widget.
@@ -64,7 +65,60 @@ Panel {
   }
 
   readonly property var state: Model.parseState(stateProc.text)
-  readonly property var displays: Model.displays(state)
+
+  // Pin and hide preferences. Stored in XDG config rather than inside the
+  // plugin's git checkout so hot reloads, shell restarts and plugin updates
+  // keep them (and an explicit empty pins list stays unpinned).
+  readonly property string prefsPath:
+    (Quickshell.env("XDG_CONFIG_HOME") || (Quickshell.env("HOME") + "/.config")) + "/omarchy/wireless-display-prefs.json"
+  property var prefs: Model.defaultPrefs()
+  property bool prefsReady: false
+  property bool managePrefsOpen: false
+
+  function applyPrefsUpdate(next) {
+    prefs = Model.normalizePrefs(next)
+    if (prefsReady) prefsFile.setText(JSON.stringify(prefs) + "\n")
+  }
+
+  function togglePinFor(item) {
+    applyPrefsUpdate(Model.togglePin(prefs, item))
+  }
+
+  function setHiddenFor(item, hide) {
+    applyPrefsUpdate(Model.setHidden(prefs, item, hide))
+  }
+
+  readonly property var displays: Model.displays(state, prefs)
+
+  FileView {
+    id: prefsFile
+    path: root.prefsPath
+    blockLoading: true
+    atomicWrites: true
+    watchChanges: true
+    printErrors: false
+
+    onLoaded: {
+      var parsed = Model.parsePrefs(text())
+      // Our own atomic setText write echoes onFileChanged; comparing the
+      // canonical structures avoids rubber-stamping a fresh `var` object
+      // (and rebuilding the row model) on every click.
+      if (JSON.stringify(parsed) !== JSON.stringify(root.prefs)) {
+        root.prefs = parsed
+      }
+      root.prefsReady = true
+    }
+    onLoadFailed: {
+      if (!root.prefsReady) {
+        root.prefs = Model.defaultPrefs()
+        root.prefsReady = true
+        Qt.callLater(function() {
+          prefsFile.setText(JSON.stringify(root.prefs) + "\n")
+        })
+      }
+    }
+    onFileChanged: reload()
+  }
   readonly property var missingBackends: Model.missingBackends(state)
   readonly property bool hasConnected: Model.hasConnected(state)
   readonly property bool busy: Model.isBusy(state)
@@ -190,6 +244,7 @@ Panel {
   // one call, so there is no window where the panel has disconnected but not
   // yet started looking again.
   function requestRescan() {
+    root.managePrefsOpen = false
     if (root.hasConnected) {
       root.rescanConfirmOpen = true
       return
@@ -222,6 +277,7 @@ Panel {
       scanProc.command = [root.ctl, "scan-start"]
     } else {
       root.rescanConfirmOpen = false
+      root.managePrefsOpen = false
       root.closeCredentialPrompt()
       scanProc.command = [root.ctl, "scan-stop"]
     }
@@ -260,13 +316,18 @@ Panel {
     bar: root.bar
     open: root.opened
     contentWidth: panel.fittedContentWidth(Style.space(380))
-    contentHeight: panel.fittedContentHeight(panelBody.implicitHeight, Style.space(560))
+    contentHeight: panel.fittedContentHeight(
+      root.managePrefsOpen
+        ? Math.max(panelBody.implicitHeight, Style.space(440))
+        : panelBody.implicitHeight,
+      Style.space(560))
 
     // An Item rather than the Column directly, so the confirmation can
     // overlay the content instead of being laid out as another row in it.
     Item {
       id: panelBody
       width: parent.width
+      height: parent.height
       implicitHeight: panelColumn.implicitHeight
 
       Column {
@@ -277,20 +338,15 @@ Panel {
         // --- row 1: what this is, what it is doing, and a way to look again
         PanelHero {
           id: hero
-          width: parent.width
-          title: "Wireless Display"
+          // PanelHero reserves a hero-icon slot even with no iconComponent.
+          // Offset the whole hero by that empty inset while preserving its
+          // right edge, so the title aligns with the content below.
+          x: -Style.heroTitleInset(0)
+          width: parent.width + Style.heroTitleInset(0)
+          title: "Cast"
           meta: Model.headerSubtitle(root.state)
           foreground: root.bar.foreground
           fontFamily: root.bar.fontFamily
-
-          iconComponent: Component {
-            WirelessGlyph {
-              mode: root.glyphMode
-              color: root.bar.foreground
-              fontFamily: root.bar.fontFamily
-              fontSize: Style.font.display
-            }
-          }
 
           // Inert while a scan runs, and still. It used to pulse, beside a
           // status mark that animates the same scan and rows that pulse while
@@ -411,16 +467,45 @@ Panel {
         // uppercased, caption size, bold, letter-spaced, dimmed. The section
         // header uses the same size and weight but neither uppercases nor
         // letter-spaces, so the two would not sit together.
-        Text {
-          id: displaysLabel
-          textFormat: Text.PlainText
+        Item {
+          id: displaysHeaderRow
           width: parent.width
-          text: "Displays".toUpperCase()
-          color: Qt.darker(root.bar.foreground, 1.4)
-          font.family: root.bar.fontFamily
-          font.pixelSize: Style.font.caption
-          font.bold: true
-          font.letterSpacing: 1.2
+          height: Math.max(displaysLabel.implicitHeight, managePrefsButton.implicitHeight)
+
+          Text {
+            id: displaysLabel
+            anchors.left: parent.left
+            anchors.right: managePrefsButton.left
+            anchors.rightMargin: Style.spacing.sm
+            anchors.verticalCenter: parent.verticalCenter
+            elide: Text.ElideRight
+            textFormat: Text.PlainText
+            text: "Displays".toUpperCase()
+            color: Qt.darker(root.bar.foreground, 1.4)
+            font.family: root.bar.fontFamily
+            font.pixelSize: Style.font.caption
+            font.bold: true
+            font.letterSpacing: 1.2
+          }
+
+          Button {
+            id: managePrefsButton
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            text: root.prefs.hidden.length > 0
+              ? "Pins & hidden (" + root.prefs.hidden.length + ")"
+              : "Pins & hidden"
+            fontSize: Style.font.caption
+            fontFamily: root.bar.fontFamily
+            horizontalPadding: Style.space(2)
+            verticalPadding: Style.space(2)
+            tooltipText: "Manage pinned and hidden displays"
+            foreground: root.bar.foreground
+            onClicked: {
+              root.rescanConfirmOpen = false
+              root.managePrefsOpen = true
+            }
+          }
         }
 
         // --- row 3: every display, connected first ------------------------
@@ -447,6 +532,13 @@ Panel {
               property string displayId: modelData.id
               property bool isConnected: modelData.connected
               property bool isPending: modelData.pending
+              property bool isPinned: modelData.pinned
+              property var targetItem: ({
+                key: modelData.key,
+                id: modelData.id,
+                name: modelData.name,
+                protocol: modelData.protocol
+              })
 
               // Whether this display's mode is a choice at all. Miracast
               // always is; an AirPlay row is only where the running daemon
@@ -468,84 +560,90 @@ Panel {
               property string awaiting: modelData.awaiting
               expanded: root.credentialId === modelData.id
 
+              leadingAction: Component {
+                Button {
+                  id: pairButton
+                  visible: !displayRow.isConnected
+                  tooltipText: displayRow.isPending ? "Connecting…"
+                    : (displayRow.mode === "extend"
+                      ? "Pair, extending onto this display"
+                      : "Pair, mirroring onto this display")
+                  iconText: "\u{F0118}" // md-cast (outline)
+                  iconSize: Style.font.icon
+                  enabled: !root.busy
+                  foreground: enabled ? root.bar.foreground : Qt.darker(root.bar.foreground, 1.4)
+                  fontFamily: root.bar.fontFamily
+                  onClicked: root.pair(displayRow.displayId)
+                }
+              }
+
               actions: Component {
                 Row {
                   spacing: Style.spacing.controlGap
 
-                  // Read-only while the display is live. The mode is settled
-                  // during pairing -- extend has Hyprland create an output,
-                  // mirroring does not -- so changing it means tearing the
-                  // session down and pairing again, which is not something a
-                  // stray click on a switch should do. `busy` swallows the
-                  // click while leaving hover, cursor and tooltip alone,
-                  // which is exactly how a read-only switch should behave.
-                  //
-                  // Sized off the label rather than the theme's control
-                  // height, as the network panel's band switch is: at full
-                  // size the switch dwarfs the row it sits in.
-                  ToggleSwitch {
-                    id: modeSwitch
-                    visible: displayRow.modal
-                    anchors.verticalCenter: parent.verticalCenter
-                    trackHeight: Math.round(modeLabel.font.pixelSize * 1.2)
-                    cursorPad: Style.space(3)
-                    checked: displayRow.mode === "extend"
-                    busy: displayRow.live
-                    foreground: root.bar.foreground
-                    onToggled: root.setModeFor(displayRow.displayId,
-                      displayRow.mode === "extend" ? "mirror" : "extend")
-
-                    PanelToolTip {
-                      visible: modeSwitch.containsMouse
-                      text: displayRow.mode === "extend"
-                        ? "Extend mode"
-                        : "Mirroring mode"
-                      fontFamily: root.bar.fontFamily
-                    }
-                  }
-
-                  // Names the switch, rather than reporting its state -- the
-                  // switch does that. Styled as the DISPLAYS label above is,
-                  // so the row reads as a labelled control and not as a
-                  // second piece of text about the display.
-                  Text {
-                    id: modeLabel
-                    visible: displayRow.modal
-                    textFormat: Text.PlainText
-                    anchors.verticalCenter: parent.verticalCenter
-                    text: "Extend".toUpperCase()
-                    color: Qt.darker(root.bar.foreground, 1.4)
-                    font.family: root.bar.fontFamily
-                    font.pixelSize: Style.font.caption
-                    font.bold: true
-                    font.letterSpacing: 1.2
-                  }
-
-                  // The chain-link glyph is U+F0337, Nerd Font's md-link, not
-                  // U+1F517: the plain-Unicode link is absent from
-                  // CaskaydiaMono Nerd Font and falls back to Noto Color
-                  // Emoji, which renders a colour pictograph beside a row of
-                  // monochrome marks.
-                  //
-                  // Still, and dimmed while inert -- every row's is while a
-                  // connect is in flight. It used to pulse on the row being
-                  // connected; the status mark and the header's "Connecting
-                  // to …" already say that, and one moving thing is enough.
+                  // One compact, labeled control replaces the switch plus
+                  // its separate EXTEND label. A tap switches modes; live
+                  // sessions are read-only because changing mode requires a
+                  // disconnect and a new pairing.
+                  // Compact, fixed-size action targets keep the row calm and
+                  // make the action order consistent across every display.
                   Button {
-                    id: pairButton
-                    visible: !displayRow.isConnected
+                    id: pinButton
                     anchors.verticalCenter: parent.verticalCenter
-                    tooltipText: displayRow.isPending
-                      ? "Connecting…"
-                      : (displayRow.mode === "extend"
-                        ? "Pair, extending onto this display"
-                        : "Pair, mirroring onto this display")
-                    iconText: "󰌷"
+                    width: Style.space(32)
+                    height: width
+                    horizontalPadding: 0
+                    verticalPadding: 0
+                    iconText: displayRow.isPinned ? "󰐃" : "󰤱"
                     iconSize: Style.font.icon
-                    enabled: !root.busy
-                    foreground: enabled ? root.bar.foreground : Qt.darker(root.bar.foreground, 1.4)
+                    selected: displayRow.isPinned
+                    accent: Commons.Color.accent
+                    tooltipText: displayRow.isPinned
+                      ? "Unpin display"
+                      : "Pin display to the top"
+                    foreground: root.bar.foreground
                     fontFamily: root.bar.fontFamily
-                    onClicked: root.pair(displayRow.displayId)
+                    onClicked: root.togglePinFor(displayRow.targetItem)
+                  }
+
+                  Button {
+                    id: modeChip
+                    visible: displayRow.modal
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: Style.space(32)
+                    height: width
+                    horizontalPadding: 0
+                    verticalPadding: 0
+                    iconText: displayRow.mode === "extend" ? "\u{F037A}" : "\u{F0379}"
+                    iconSize: Style.font.icon
+                    tooltipText: displayRow.live
+                      ? (displayRow.mode === "extend" ? "Extend mode (connected)" : "Mirror mode (connected)")
+                      : "Switch to " + (displayRow.mode === "extend" ? "mirroring" : "extending")
+                    enabled: !displayRow.live
+                    fontFamily: root.bar.fontFamily
+                    foreground: enabled ? root.bar.foreground : Qt.darker(root.bar.foreground, 1.4)
+                    onClicked: root.setModeFor(displayRow.displayId,
+                      displayRow.mode === "extend" ? "mirror" : "extend")
+                  }
+
+                  Button {
+                    id: hideButton
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: Style.space(32)
+                    height: width
+                    horizontalPadding: 0
+                    verticalPadding: 0
+                    iconText: "󰛑" // md-eye_off_outline
+                    iconSize: Style.font.icon
+                    enabled: !displayRow.live
+                    tooltipText: displayRow.live
+                      ? "Disconnect first to hide this display"
+                      : "Hide display"
+                    foreground: enabled
+                      ? Qt.darker(root.bar.foreground, 1.15)
+                      : Qt.darker(root.bar.foreground, 2.4)
+                    fontFamily: root.bar.fontFamily
+                    onClicked: root.setHiddenFor(displayRow.targetItem, true)
                   }
 
                   // U+F0159, md-close-circle -- the same mark the stock
@@ -560,13 +658,15 @@ Panel {
                     id: disconnectButton
                     visible: displayRow.isConnected
                     anchors.verticalCenter: parent.verticalCenter
+                    width: Style.space(32)
+                    height: width
+                    horizontalPadding: 0
+                    verticalPadding: 0
                     iconText: "󰅙"
                     iconSize: Style.font.icon
                     tooltipText: "Disconnect"
                     foreground: root.bar.foreground
                     fontFamily: root.bar.fontFamily
-                    implicitWidth: pairButton.implicitWidth
-                    implicitHeight: pairButton.implicitHeight
                     onClicked: root.disconnectFrom(displayRow.displayId)
                   }
                 }
@@ -711,6 +811,36 @@ Panel {
           }
         }
 
+      }
+
+      Loader {
+        id: prefsOverlayLoader
+        width: parent.width
+        height: parent.height
+        anchors.left: parent.left
+        anchors.top: parent.top
+        z: 5
+        active: root.managePrefsOpen
+        visible: root.managePrefsOpen
+
+        sourceComponent: Component {
+          Item {
+            anchors.fill: parent
+
+            PrefsMenu {
+              anchors.fill: parent
+              bar: root.bar
+              pinItems: root.prefs.pins
+              hiddenItems: root.prefs.hidden
+              onCloseRequested: root.managePrefsOpen = false
+              onUnpinRequested: function(item) { root.togglePinFor(item) }
+              // Unpin in PrefsMenu emits unpinRequested with the record;
+              // Model.togglePin toggles by exact key so it only removes.
+              onUnhideRequested: function(item) { root.setHiddenFor(item, false) }
+              onUnhideAllRequested: root.applyPrefsUpdate(Model.clearHidden(root.prefs))
+            }
+          }
+        }
       }
 
       ConfirmDialog {

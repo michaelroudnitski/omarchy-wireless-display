@@ -24,6 +24,7 @@ BorderSurface {
   // its own instance; see the note at the call site about `modelData` not
   // resolving inside it.
   property Component actions: null
+  property Component leadingAction: null
 
   // Optional content revealed *below* the row, growing the box rather than
   // opening anything over it — the same shape the stock network panel uses for
@@ -50,10 +51,18 @@ BorderSurface {
   // No leading glyph. Every row in both lists would carry the same one, so it
   // distinguished nothing -- the name and the mode line already say which
   // display this is and what it is doing.
-  Column {
-    id: labels
+  Loader {
+    id: leadingActionLoader
+    sourceComponent: root.leadingAction
     anchors.left: parent.left
     anchors.leftMargin: Style.spacing.sm
+    anchors.verticalCenter: parent.verticalCenter
+  }
+
+  Column {
+    id: labels
+    anchors.left: leadingActionLoader.item ? leadingActionLoader.right : parent.left
+    anchors.leftMargin: leadingActionLoader.item ? Style.spacing.sm : Style.spacing.sm
     anchors.right: actionLoader.left
     anchors.rightMargin: Style.spacing.sm
     anchors.top: parent.top
